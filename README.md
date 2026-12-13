@@ -11,7 +11,8 @@ No human intervenes during the run.
 - How the factory is built and why: see [`FACTORY.md`](FACTORY.md)
 - The seats' standing instructions: [`mandates/`](mandates/)
 - The full room transcript of the run that produced the service: `room.json`
-  (exported from BAND, saved unchanged)
+  (to be exported from BAND after the official run and saved unchanged;
+  not present before the run)
 
 ## The service
 

@@ -1,0 +1,28 @@
+# Local seat / runtime config — never commit (may carry API keys)
+opencode.json
+.claude/
+settings.json
+settings.json.bak*
+*.bak
+*.bak-*
+
+# Secrets and credentials
+.env
+.env.*
+*params*
+*secret*
+*credential*
+*keypair*
+*.pem
+*.key
+
+# Logs and recordings (originals live outside the repo)
+*.log
+recordings/
+*.mkv
+*.mp4
+
+# Tooling noise
+node_modules/
+__pycache__/
+.DS_Store

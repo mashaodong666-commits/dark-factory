@@ -32,9 +32,14 @@ event rules, task details in a mandate are a disqualifier).
 4. **Review** — the Reviewer re-runs everything itself (never trusting the handoff),
    checks scope (no files from later stages), and posts APPROVED or BLOCKED with
    per-criterion evidence in `REVIEW.md`, @mentioning the next seat.
-5. **Loop or freeze** — BLOCKED goes back to the Builder with the failing criterion named;
-   a stage blocked twice is re-planned smaller by the Planner. APPROVED freezes the stage
-   and the Planner issues the next one.
+5. **Loop or freeze** — the return chain for a BLOCKED stage is fixed:
+   Reviewer → Planner → Builder. The Reviewer @mentions the Planner (never the
+   Builder directly) with the failing criterion named; the Planner re-issues the
+   stage to the Builder scoped to that criterion only; the Builder fixes it and
+   hands back to the Reviewer. If the same stage is BLOCKED a second time, the
+   Planner must re-plan it smaller (or change approach) before re-issuing — the
+   Builder never pushes ahead, widens scope, or starts the next stage on its own.
+   APPROVED freezes the stage and the Planner issues the next one.
 
 ## 3. Stand it up (reproduce this factory)
 
