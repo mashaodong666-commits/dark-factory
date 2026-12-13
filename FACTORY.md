@@ -13,8 +13,8 @@ Team: `dunjingma` (solo) · BAND handles: `mashaodong666/planner`,
 
 | Seat | Runtime | Model | Mandate | Owns | Never does |
 |---|---|---|---|---|---|
-| Planner | Claude Code | deepseek-v4.1-flash | `mandates/planner.md` | Splitting the task into stages in `PLAN.md`, numbered acceptance criteria, issuing one stage at a time, closing the run | Writing or editing the deliverable's code |
-| Builder | Claude Code | deepseek-v4.1-flash | `mandates/builder.md` | Implementing exactly one stage, running its tests, recording commands/outputs/exit codes in `HANDOFF.md` | Starting the next stage before the Reviewer approves the current one |
+| Planner | Claude Code | qwen4-max | `mandates/planner.md` | Splitting the task into stages in `PLAN.md`, numbered acceptance criteria, issuing one stage at a time, closing the run | Writing or editing the deliverable's code |
+| Builder | Claude Code | qwen4-max | `mandates/builder.md` | Implementing exactly one stage, running its tests, recording commands/outputs/exit codes in `HANDOFF.md` | Starting the next stage before the Reviewer approves the current one |
 | Reviewer | OpenCode | glm-5.3 | `mandates/reviewer.md` | Independently re-running the Builder's commands, checking each numbered criterion, issuing APPROVED / BLOCKED in `REVIEW.md` | Approving on the Builder's word alone; editing the deliverable |
 
 All models are reached through one Anthropic-compatible API endpoint (Qianwen Maas).
@@ -60,7 +60,7 @@ OpenCode, Git, and an API key for the model endpoint in the seats' local config
 | Choice | Why | Cost / risk |
 |---|---|---|
 | Reviewer on a different runtime (OpenCode) than the builders (Claude Code) | A reviewer sharing the builder's runtime shares its blind spots; heterogeneity makes the check independent in tooling as well as in model | Two toolchains to install and keep configured |
-| Small, fast models on all seats (DeepSeek flash class + GLM) | The event's small-model prize track; speed keeps a multi-stage run inside the window | Less raw reasoning headroom — mitigated by small stages and numbered criteria |
+| Flagship Planner/Builder (qwen4-max) with a heterogeneous Reviewer (GLM-5.3), chosen from measured bench results | The event allows any model (organizer update, 2026-12-10; the earlier small-model category was removed), so seats are picked on measured performance, not category eligibility; the strongest measured model plans and builds, while a different model family reviews so the check stays independent | Higher per-token cost than flash-class seats — bounded by small stages, numbered criteria, and evidence files instead of open-ended chat |
 | Identity anchor as the first line of every mandate (own handle, own mandate path, the other seats are someone else) | In rehearsal #1 the Planner seat misidentified itself as the Builder and the pipeline stalled at the first handoff; the anchor + per-seat smoke checks fixed it | None observed |
 | One shared working folder for all seats | Handoffs are files (`PLAN.md`, `HANDOFF.md`, `REVIEW.md`) that every seat — and the judges — can inspect | Seats must respect stage scope; the Reviewer's scope check (git status) guards this |
 | Evidence files instead of chat claims | "Done" is a file with commands and exit codes, not a message; the Reviewer re-runs rather than reads | Slightly slower stages |
