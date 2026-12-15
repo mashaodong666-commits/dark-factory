@@ -13,9 +13,9 @@ Team: `dunjingma` (solo) · BAND handles: `mashaodong666/planner`,
 
 | Seat | Runtime | Model | Mandate | Owns | Never does |
 |---|---|---|---|---|---|
-| Planner | Claude Code | qwen4-max | `mandates/planner.md` | Splitting the task into stages in `PLAN.md`, numbered acceptance criteria, issuing one stage at a time, closing the run | Writing or editing the deliverable's code |
-| Builder | Claude Code | qwen4-max | `mandates/builder.md` | Implementing exactly one stage, running its tests, recording commands/outputs/exit codes in `HANDOFF.md` | Starting the next stage before the Reviewer approves the current one |
-| Reviewer | OpenCode | glm-5.3 | `mandates/reviewer.md` | Independently re-running the Builder's commands, checking each numbered criterion, issuing APPROVED / BLOCKED in `REVIEW.md` | Approving on the Builder's word alone; editing the deliverable |
+| Planner | Claude Code | deepseek-v4.1-flash | `mandates/planner.md` | Splitting the task into stages in `PLAN.md`, numbered acceptance criteria, issuing one stage at a time, closing the run | Writing or editing the deliverable's code |
+| Builder | Claude Code | deepseek-v4.1-flash | `mandates/builder.md` | Implementing exactly one stage, running its tests, recording commands/outputs/exit codes in `HANDOFF.md` | Starting the next stage before the Reviewer approves the current one |
+| Reviewer | OpenCode | qwen4-max | `mandates/reviewer.md` | Independently re-running the Builder's commands, checking each numbered criterion, issuing APPROVED / BLOCKED in `REVIEW.md` | Approving on the Builder's word alone; editing the deliverable |
 
 All models are reached through one Anthropic-compatible API endpoint (Qianwen Maas).
 The mandates are generic by design — they describe the seat, never the task (per the
@@ -65,7 +65,7 @@ OpenCode, Git, and an API key for the model endpoint in the seats' local config
 | Choice | Why | Cost / risk |
 |---|---|---|
 | Reviewer on a different runtime (OpenCode) than the builders (Claude Code) | A reviewer sharing the builder's runtime shares its blind spots; heterogeneity makes the check independent in tooling as well as in model | Two toolchains to install and keep configured |
-| Flagship Planner/Builder (qwen4-max) with a heterogeneous Reviewer (GLM-5.3), chosen from measured bench results | The event allows any model (organizer update, 2026-12-10; the earlier small-model category was removed), so seats are picked on measured performance, not category eligibility; the strongest measured model plans and builds, while a different model family reviews so the check stays independent | Higher per-token cost than flash-class seats — bounded by small stages, numbered criteria, and evidence files instead of open-ended chat |
+| Strongest available Planner/Builder (deepseek-v4.1-flash) with a heterogeneous, fast Reviewer (qwen4-max), chosen from measured bench results | The event allows any model (organizer update, 2026-12-10; the earlier small-model category was removed), so seats are picked on measured performance: in our pre-run bench qwen4-max and glm-5.3 both scored 8/8 but glm-5.3 was far slower, so the Reviewer seat went to the fastest correct model from a different family than the builders | Planner/Builder latency is higher than the Reviewer's; bounded by small stages, numbered criteria, and evidence files instead of open-ended chat |
 | Identity anchor as the first line of every mandate (own handle, own mandate path, the other seats are someone else) | In rehearsal #1 the Planner seat misidentified itself as the Builder and the pipeline stalled at the first handoff; the anchor + per-seat smoke checks fixed it | None observed |
 | One shared working folder for all seats | Handoffs are files (`PLAN.md`, `HANDOFF.md`, `REVIEW.md`) that every seat — and the judges — can inspect | Seats must respect stage scope; the Reviewer's scope check (git status) guards this |
 | Evidence files instead of chat claims | "Done" is a file with commands and exit codes, not a message; the Reviewer re-runs rather than reads | Slightly slower stages |
@@ -73,23 +73,33 @@ OpenCode, Git, and an API key for the model endpoint in the seats' local config
 
 ## 5. Measured data (official run)
 
-_TBD — filled from the official run only. Numbers come from the room export, the
-agents' session logs and `band usage`; anything not measured is written as "not
-measured", never estimated._
+Run: night of 2026-12-14 → 2026-12-15 (Asia/Shanghai). One room, one shared
+folder, four stages in order. Times below are when the Reviewer's APPROVED verdict
+landed; per-seat message/tool-call counts and total cost were not measured by the
+operator (token usage is in `usage.json`; the OpenCode Reviewer seat does not appear
+there — see the participant guide — and its spend was not separately metered).
 
-- Run window: TBD
-- Stages: TBD (passed / blocked / re-planned counts)
-- Wall-clock per stage: TBD
-- Messages and tool calls per seat: TBD
-- Total cost: TBD
+- Stage 1 APPROVED ≈01:30 · Stage 2 APPROVED ≈02:15 · Stage 3 APPROVED ≈03:36
+  (after one BLOCKED round) · Stage 4 APPROVED ≈07:28 (after one BLOCKED round).
+- Stages: 4 approved / 2 blocked-then-fixed / 0 re-planned.
+- Final service verified by the operator in a clean container with `--network none`:
+  `/health` returned `{"status":"ok"}`.
+- Messages and tool calls per seat: not measured. Total cost: not measured.
 
 ## 6. How bad work got caught
 
-_TBD — every BLOCKED / reject from the official run, with the failing criterion, the
-Reviewer's evidence, and the fixing change. (In the dress rehearsal the Reviewer
-independently re-ran all commands, caught no failing criterion, and filed one
-non-blocking note: a non-UTF-8 input file produced a raw traceback instead of a clean
-error line — recorded in the rehearsal `REVIEW.md` as out-of-scope for that stage.)_
+Two BLOCKED verdicts in the official run, both fixed and re-reviewed to APPROVED:
+
+- **Stage 3, criterion S3-03** — Reviewer blocked; Builder fixed scoped to that
+  criterion; re-review passed (≈03:36).
+- **Stage 4, two defects** — (a) late-scan handling left the current `opened_day`
+  stale (S4-04/S4-05); (b) the full `as_of`/`known` summary took 1.87s against a
+  1s budget (S4-12/S1-01). Builder fixed both; summary dropped to 0.08–0.11s;
+  re-review passed (≈07:28).
+
+(In the dress rehearsal the Reviewer independently re-ran all commands, caught no
+failing criterion, and filed one non-blocking note: a non-UTF-8 input file produced
+a raw traceback instead of a clean error line.)
 
 ## 7. What failed / what we tried and dropped
 
@@ -108,7 +118,18 @@ error line — recorded in the rehearsal `REVIEW.md` as out-of-scope for that st
 
 ## 8. What we would change next time
 
-_TBD after the official run — mandate revisions and factory changes, with reasons._
+- **Preflight the host, not just the seats.** The official run lost time to host
+  faults, not model faults: the system drive filled with ~57 GB of stale temp
+  directories (Docker stopped until cleaned), and an unrelated parked agent
+  integration leaked 254 helper processes and starved the machine until killed.
+  A disk/process preflight and a cleanup guard are now part of our runbook.
+- **Permission mode is part of the factory.** The Planner's first session ran in a
+  safety-classifier mode that silently blocked file writes; the run only started
+  after the seats were switched to unattended mode. Verify each seat can write and
+  execute in the smoke check, not just reply.
+- **Handoff transport needs a fallback.** One Builder handoff message wedged for
+  ~27 minutes; the seat recovered by sending via the peer CLI. Mandates should name
+  the fallback explicitly.
 
 ## 9. Files in this repo
 

@@ -1,0 +1,33 @@
+{
+  "workspace": "D:\\dark-factory\\rehearsal-1",
+  "sessions": 5,
+  "models": {
+    "deepseek-v4.1-flash": {
+      "input": 1894339,
+      "cache_write": 0,
+      "cache_read": 177358080,
+      "output": 1119275,
+      "first": "2026-12-09T09:13:21.977Z",
+      "last": "2026-12-14T23:29:21.208Z",
+      "sessions": 3
+    },
+    "qwen4-max": {
+      "input": 139,
+      "cache_write": 277803,
+      "cache_read": 1531068,
+      "output": 20153,
+      "first": "2026-12-11T10:57:20.500Z",
+      "last": "2026-12-13T13:51:01.798Z",
+      "sessions": 3
+    },
+    "deepseek-v4-pro": {
+      "input": 13259,
+      "cache_write": 0,
+      "cache_read": 0,
+      "output": 25,
+      "first": "2026-12-09T09:11:38.531Z",
+      "last": "2026-12-09T09:11:38.531Z",
+      "sessions": 1
+    }
+  }
+}

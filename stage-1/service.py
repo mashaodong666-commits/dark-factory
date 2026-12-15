@@ -1,0 +1,1494 @@
+"""Exposure Stage 1 service: validation, state, persistence and domain rules.
+
+State lives in SQLite (WAL, synchronous=FULL), so every accepted response
+survives a container restart including SIGKILL. One connection guarded by one
+lock serialises requests, which makes the section 1 rules hold under concurrent
+requests and retries.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import threading
+
+VERSION_RE = re.compile(r"^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$")
+PACKAGE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+EXPORT_FORMAT = "exposure-stage-1"
+EXPORT_VERSION = 1
+
+
+class ApiError(Exception):
+    """An error rendered as the documented error envelope."""
+
+    def __init__(self, status, code, message):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+    def body(self):
+        return {"error": {"code": self.code, "message": self.message}}
+
+
+def _vf(message):
+    raise ApiError(422, "validation_failed", message)
+
+
+def _not_found(message):
+    raise ApiError(404, "not_found", message)
+
+
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def parse_version(value):
+    """Return (major, minor, patch) for a valid version string, else None."""
+    if not isinstance(value, str):
+        return None
+    match = VERSION_RE.fullmatch(value)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.groups())
+
+
+def version_str(version):
+    return "%d.%d.%d" % version
+
+
+def valid_package(value):
+    return isinstance(value, str) and PACKAGE_RE.fullmatch(value) is not None
+
+
+def valid_id(value):
+    return isinstance(value, str) and ID_RE.fullmatch(value) is not None
+
+
+def in_range(version, rng):
+    introduced, fixed = rng
+    if introduced is not None and version < introduced:
+        return False
+    if fixed is not None and not version < fixed:
+        return False
+    return True
+
+
+def in_any_range(version, ranges):
+    return any(in_range(version, rng) for rng in ranges)
+
+
+def _only_keys(obj, allowed, what="body"):
+    if not isinstance(obj, dict):
+        _vf("%s must be a JSON object" % what)
+    unknown = set(obj) - set(allowed)
+    if unknown:
+        _vf("%s has unknown field(s): %s" % (what, ", ".join(sorted(unknown))))
+
+
+def _require(obj, keys, what="body"):
+    _only_keys(obj, keys, what)
+    missing = [key for key in keys if key not in obj]
+    if missing:
+        _vf("%s is missing field(s): %s" % (what, ", ".join(missing)))
+
+
+def _int_field(obj, key, low, high, what="body"):
+    value = obj[key]
+    if type(value) is not int:
+        _vf("%s.%s must be an integer" % (what, key))
+    if value < low or value > high:
+        _vf("%s.%s is out of range" % (what, key))
+    return value
+
+
+def _day(obj, key="day"):
+    return _int_field(obj, key, 0, 10 ** 15)
+
+
+def _windows(value):
+    if not isinstance(value, list) or not value:
+        _vf("windows must be a non-empty list")
+    result = []
+    for item in value:
+        if type(item) is not int or not 0 <= item <= 6:
+            _vf("windows must hold integers 0 to 6")
+        if item in result:
+            _vf("windows must hold distinct integers")
+        result.append(item)
+    return result
+
+
+def _version_field(obj, key, what="body"):
+    version = parse_version(obj[key])
+    if version is None:
+        _vf("%s.%s is not a version" % (what, key))
+    return version
+
+
+def _id_field(obj, key, what="body"):
+    value = obj[key]
+    if not valid_id(value):
+        _vf("%s.%s is not a valid id" % (what, key))
+    return value
+
+
+def _package_field(obj, key, what="body"):
+    value = obj[key]
+    if not valid_package(value):
+        _vf("%s.%s is not a valid package name" % (what, key))
+    return value
+
+
+def _token_value(value, what="token"):
+    if not isinstance(value, str) or value == "":
+        _vf("%s must be a non-empty string" % what)
+    return value
+
+
+def parse_ranges(value):
+    """Validate 1-10 ranges; return (JSON-ready ranges, parsed range tuples)."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 10:
+        _vf("ranges must be a list of 1 to 10 ranges")
+    ready = []
+    parsed = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"introduced", "fixed"}:
+            _vf("each range must have exactly introduced and fixed")
+        raw_introduced = item["introduced"]
+        raw_fixed = item["fixed"]
+        introduced = None if raw_introduced is None else parse_version(raw_introduced)
+        fixed = None if raw_fixed is None else parse_version(raw_fixed)
+        if raw_introduced is not None and introduced is None:
+            _vf("range.introduced is not a version")
+        if raw_fixed is not None and fixed is None:
+            _vf("range.fixed is not a version")
+        if introduced is not None and fixed is not None and not introduced < fixed:
+            _vf("range.introduced must be older than range.fixed")
+        ready.append({
+            "introduced": None if introduced is None else version_str(introduced),
+            "fixed": None if fixed is None else version_str(fixed),
+        })
+        parsed.append((introduced, fixed))
+    return ready, parsed
+
+
+def _scan_packages(value):
+    if not isinstance(value, list):
+        _vf("packages must be a list")
+    result = []
+    seen = set()
+    for item in value:
+        _require(item, ("package", "version"))
+        package = _package_field(item, "package")
+        version = _version_field(item, "version")
+        if package in seen:
+            _vf("a package may appear only once")
+        seen.add(package)
+        result.append({"package": package, "version": version_str(version)})
+    return result
+
+
+def validate_release(body):
+    _require(body, ("package", "version", "day"))
+    return {
+        "package": _package_field(body, "package"),
+        "version": version_str(_version_field(body, "version")),
+        "day": _day(body),
+    }
+
+
+def validate_advisory(body):
+    _require(body, ("advisory_id", "package", "ranges", "severity", "likelihood", "day"))
+    ranges, _ = parse_ranges(body["ranges"])
+    return {
+        "advisory_id": _id_field(body, "advisory_id"),
+        "package": _package_field(body, "package"),
+        "ranges": ranges,
+        "severity": _int_field(body, "severity", 0, 100),
+        "likelihood": _int_field(body, "likelihood", 0, 1000),
+        "day": _day(body),
+    }
+
+
+def validate_exploited(body):
+    _require(body, ("day",))
+    return {"day": _day(body)}
+
+
+def validate_scan(body):
+    _require(body, ("day", "packages"))
+    return {"day": _day(body), "packages": _scan_packages(body["packages"])}
+
+
+def validate_change(body):
+    if not isinstance(body, dict):
+        _vf("body must be a JSON object")
+    _only_keys(body, ("day", "criticality", "windows"))
+    if "day" not in body:
+        _vf("body is missing field: day")
+    if "criticality" not in body and "windows" not in body:
+        _vf("a change needs criticality, windows or both")
+    result = {"day": _day(body)}
+    if "criticality" in body:
+        result["criticality"] = _int_field(body, "criticality", 1, 5)
+    if "windows" in body:
+        result["windows"] = _windows(body["windows"])
+    return result
+
+
+def validate_tokens(body):
+    if not isinstance(body, dict):
+        _vf("body must be a JSON object")
+    _only_keys(body, ("token", "day", "team_id", "role"))
+    if "token" not in body:
+        _vf("body is missing field: token")
+    if "day" not in body:
+        _vf("body is missing field: day")
+    has_team = "team_id" in body
+    has_role = "role" in body
+    if has_team == has_role:
+        _vf("name exactly one of role or team_id")
+    result = {"token": _token_value(body["token"]), "day": _day(body)}
+    if has_team:
+        result["team_id"] = _id_field(body, "team_id")
+    else:
+        role = body["role"]
+        if role not in ("feed", "scanner"):
+            _vf("role must be feed or scanner")
+        result["role"] = role
+    return result
+
+
+def validate_plan(body):
+    _require(body, ("day", "slots"))
+    return {"day": _day(body), "slots": _int_field(body, "slots", 0, 1000)}
+
+
+def validate_reset(body):
+    _require(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
+    teams = body["teams"]
+    deployments = body["deployments"]
+    if not isinstance(teams, list):
+        _vf("teams must be a list")
+    if not isinstance(deployments, list):
+        _vf("deployments must be a list")
+    tokens = set()
+
+    def add_token(value):
+        token = _token_value(value)
+        if token in tokens:
+            _vf("tokens must be unique")
+        tokens.add(token)
+        return token
+
+    clean_teams = []
+    team_ids = set()
+    for item in teams:
+        _require(item, ("team_id", "token"), "team")
+        team_id = _id_field(item, "team_id", "team")
+        if team_id in team_ids:
+            _vf("team ids must be unique")
+        team_ids.add(team_id)
+        clean_teams.append({"team_id": team_id, "token": add_token(item["token"])})
+
+    clean_deployments = []
+    deployment_ids = set()
+    for item in deployments:
+        _require(item, ("deployment_id", "team_id", "criticality", "windows"), "deployment")
+        deployment_id = _id_field(item, "deployment_id", "deployment")
+        if deployment_id in deployment_ids:
+            _vf("deployment ids must be unique")
+        deployment_ids.add(deployment_id)
+        team_id = _id_field(item, "team_id", "deployment")
+        if team_id not in team_ids:
+            _vf("deployment %s names an unknown team" % deployment_id)
+        clean_deployments.append({
+            "deployment_id": deployment_id,
+            "team_id": team_id,
+            "criticality": _int_field(item, "criticality", 1, 5, "deployment"),
+            "windows": _windows(item["windows"]),
+        })
+
+    return {
+        "teams": clean_teams,
+        "deployments": clean_deployments,
+        "feed_token": add_token(body["feed_token"]),
+        "scanner_token": add_token(body["scanner_token"]),
+        "ops_token": add_token(body["ops_token"]),
+    }
+
+
+class Caller:
+    """An authenticated caller: role plus, for a team, its team_id."""
+
+    __slots__ = ("role", "team_id")
+
+    def __init__(self, role, team_id=None):
+        self.role = role
+        self.team_id = team_id
+
+    @property
+    def key(self):
+        return self.role if self.role != "team" else "team:" + self.team_id
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS teams(team_id TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS deployments(
+    deployment_id TEXT PRIMARY KEY, team_id TEXT NOT NULL,
+    criticality INTEGER NOT NULL, windows TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS deployment_changes(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, deployment_id TEXT NOT NULL,
+    day INTEGER NOT NULL, criticality INTEGER NOT NULL, windows TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS releases(
+    package TEXT NOT NULL, version TEXT NOT NULL, day INTEGER NOT NULL,
+    PRIMARY KEY(package, version));
+CREATE TABLE IF NOT EXISTS advisories(
+    advisory_id TEXT PRIMARY KEY, package TEXT NOT NULL, ranges TEXT NOT NULL,
+    severity INTEGER NOT NULL, likelihood INTEGER NOT NULL,
+    published_day INTEGER NOT NULL, exploited_day INTEGER);
+CREATE TABLE IF NOT EXISTS scans(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, deployment_id TEXT NOT NULL,
+    day INTEGER NOT NULL, packages TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs(
+    deployment_id TEXT PRIMARY KEY, packages TEXT NOT NULL,
+    last_scan_day INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS exposures(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, deployment_id TEXT NOT NULL,
+    advisory_id TEXT NOT NULL, package TEXT NOT NULL, version TEXT NOT NULL,
+    opened_day INTEGER NOT NULL, closed_day INTEGER, fix_by INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS plans(
+    day INTEGER PRIMARY KEY, slots INTEGER NOT NULL, upgrades TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tokens_ever(token TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS token_changes(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, day INTEGER NOT NULL,
+    target TEXT NOT NULL, token TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS idempotency(
+    caller TEXT NOT NULL, key TEXT NOT NULL, path TEXT NOT NULL,
+    body TEXT NOT NULL, status INTEGER NOT NULL, response TEXT NOT NULL,
+    PRIMARY KEY(caller, key));
+CREATE INDEX IF NOT EXISTS idx_exposures_open
+    ON exposures(closed_day, deployment_id, advisory_id);
+CREATE INDEX IF NOT EXISTS idx_exposures_dep
+    ON exposures(deployment_id, closed_day);
+CREATE INDEX IF NOT EXISTS idx_advisories_pkg ON advisories(package);
+CREATE INDEX IF NOT EXISTS idx_releases_pkg ON releases(package);
+"""
+
+ALL_TABLES = (
+    "meta", "teams", "deployments", "deployment_changes", "releases",
+    "advisories", "scans", "runs", "exposures", "plans", "tokens_ever",
+    "token_changes", "idempotency",
+)
+
+
+def fix_by_for(severity, opened_day):
+    if severity >= 90:
+        return opened_day + 7
+    if severity >= 70:
+        return opened_day + 30
+    if severity >= 40:
+        return opened_day + 90
+    return opened_day + 180
+
+
+class Service:
+    def __init__(self, data_dir):
+        os.makedirs(data_dir, exist_ok=True)
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(
+            os.path.join(data_dir, "state.db"), check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=FULL")
+        self._db.execute("PRAGMA busy_timeout=30000")
+        self._db.executescript(SCHEMA)
+        for key, default in (("highest_day", "0"), ("feed_token", ""),
+                             ("scanner_token", ""), ("ops_token", "")):
+            self._db.execute(
+                "INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)", (key, default))
+        self._db.commit()
+        self._version = 0
+        self._summary_cache = None
+
+    def _bump_version(self):
+        self._version += 1
+        self._summary_cache = None
+
+    # -- meta ------------------------------------------------------------- #
+    def _get_meta(self, key, default=None):
+        row = self._db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row["value"] if row is not None else default
+
+    def _set_meta(self, key, value):
+        self._db.execute(
+            "INSERT INTO meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value)))
+
+    def highest_day(self):
+        with self._lock:
+            return int(self._get_meta("highest_day", "0"))
+
+    def _check_stale(self, day):
+        if day < int(self._get_meta("highest_day", "0")):
+            raise ApiError(409, "stale_time", "day is lower than the highest accepted day")
+
+    def _accept_day(self, day):
+        if day > int(self._get_meta("highest_day", "0")):
+            self._set_meta("highest_day", day)
+
+    # -- auth ------------------------------------------------------------- #
+    def resolve_caller(self, token):
+        with self._lock:
+            if not token:
+                return None
+            row = self._db.execute(
+                "SELECT team_id FROM teams WHERE token=?", (token,)).fetchone()
+            if row is not None:
+                return Caller("team", row["team_id"])
+            if token == self._get_meta("feed_token"):
+                return Caller("feed")
+            if token == self._get_meta("scanner_token"):
+                return Caller("scanner")
+            if token == self._get_meta("ops_token"):
+                return Caller("ops")
+            return None
+
+    # -- request helpers -------------------------------------------------- #
+    def _parse_body(self, raw):
+        if not raw:
+            _vf("a JSON body is required")
+
+        def bad_constant(text):
+            raise ValueError(text)
+
+        try:
+            data = json.loads(raw.decode("utf-8"), parse_constant=bad_constant)
+        except (UnicodeDecodeError, ValueError):
+            _vf("body is not valid JSON")
+        if not isinstance(data, dict):
+            _vf("body must be a JSON object")
+        return data
+
+    def _idempotency_replay(self, caller, key, path, body):
+        if not isinstance(key, str) or not 1 <= len(key) <= 200:
+            _vf("Idempotency-Key must be 1 to 200 characters")
+        canonical = canonical_json(body)
+        row = self._db.execute(
+            "SELECT path,body,status,response FROM idempotency "
+            "WHERE caller=? AND key=?", (caller.key, key)).fetchone()
+        if row is None:
+            return None, canonical
+        if row["path"] == path and row["body"] == canonical:
+            return (row["status"], json.loads(row["response"])), canonical
+        raise ApiError(409, "idempotency_key_reuse",
+                       "this Idempotency-Key was used for a different request")
+
+    def _idempotency_store(self, caller, key, path, canonical, status, payload):
+        self._db.execute(
+            "INSERT INTO idempotency(caller,key,path,body,status,response) "
+            "VALUES(?,?,?,?,?,?)",
+            (caller.key, key, path, canonical, status, canonical_json(payload)))
+
+    def _mutate(self, caller, key, path, body, apply):
+        """Run one idempotent change: replay, or apply and record atomically."""
+        replay, canonical = self._idempotency_replay(caller, key, path, body)
+        if replay is not None:
+            return replay
+        try:
+            with self._db:
+                status, payload = apply(body)
+                self._bump_version()
+                self._idempotency_store(caller, key, path, canonical, status, payload)
+        except ApiError as exc:
+            with self._db:
+                self._idempotency_store(
+                    caller, key, path, canonical, exc.status, exc.body())
+            raise
+        return status, payload
+
+    # -- lookup helpers --------------------------------------------------- #
+    def _advisory_row_or_404(self, advisory_id):
+        row = self._db.execute(
+            "SELECT * FROM advisories WHERE advisory_id=?", (advisory_id,)).fetchone()
+        if row is None:
+            _not_found("unknown advisory")
+        return row
+
+    def _advisory_dict_from_row(self, row):
+        return {
+            "advisory_id": row["advisory_id"],
+            "package": row["package"],
+            "ranges": json.loads(row["ranges"]),
+            "severity": row["severity"],
+            "likelihood": row["likelihood"],
+            "published_day": row["published_day"],
+            "exploited_day": row["exploited_day"],
+        }
+
+    def _deployment_row_or_404(self, deployment_id, caller=None):
+        row = self._db.execute(
+            "SELECT * FROM deployments WHERE deployment_id=?",
+            (deployment_id,)).fetchone()
+        if row is None:
+            _not_found("unknown deployment")
+        if caller is not None and caller.role == "team" and row["team_id"] != caller.team_id:
+            _not_found("unknown deployment")
+        return row
+
+    def _deployment_dict(self, row):
+        run = self._db.execute(
+            "SELECT packages,last_scan_day FROM runs WHERE deployment_id=?",
+            (row["deployment_id"],)).fetchone()
+        packages = json.loads(run["packages"]) if run is not None else []
+        packages.sort(key=lambda item: item["package"])
+        return {
+            "deployment_id": row["deployment_id"],
+            "team_id": row["team_id"],
+            "criticality": row["criticality"],
+            "windows": json.loads(row["windows"]),
+            "packages": packages,
+            "last_scan_day": run["last_scan_day"] if run is not None else None,
+        }
+
+    def _open_exposures_for_advisory(self, advisory_id, package, ranges, severity, day):
+        parsed = ranges
+        rows = self._db.execute("SELECT deployment_id,packages FROM runs").fetchall()
+        for row in rows:
+            packages = {item["package"]: item["version"]
+                        for item in json.loads(row["packages"])}
+            raw_version = packages.get(package)
+            if raw_version is None:
+                continue
+            version = parse_version(raw_version)
+            if version is None or not in_any_range(version, parsed):
+                continue
+            existing = self._db.execute(
+                "SELECT 1 FROM exposures WHERE deployment_id=? AND advisory_id=? "
+                "AND closed_day IS NULL",
+                (row["deployment_id"], advisory_id)).fetchone()
+            if existing is not None:
+                continue
+            self._db.execute(
+                "INSERT INTO exposures(deployment_id,advisory_id,package,version,"
+                "opened_day,closed_day,fix_by) VALUES(?,?,?,?,?,NULL,?)",
+                (row["deployment_id"], advisory_id, package, raw_version, day,
+                 fix_by_for(severity, day)))
+
+    def _sync_exposures(self, deployment_id, day):
+        run = self._db.execute(
+            "SELECT packages FROM runs WHERE deployment_id=?",
+            (deployment_id,)).fetchone()
+        packages = {}
+        if run is not None:
+            packages = {item["package"]: item["version"]
+                        for item in json.loads(run["packages"])}
+        open_rows = self._db.execute(
+            "SELECT * FROM exposures WHERE deployment_id=? AND closed_day IS NULL",
+            (deployment_id,)).fetchall()
+        still_open = set()
+        for row in open_rows:
+            advisory = self._advisory_row_or_404(row["advisory_id"])
+            raw_version = packages.get(advisory["package"])
+            version = parse_version(raw_version) if raw_version is not None else None
+            _, ranges = parse_ranges(json.loads(advisory["ranges"]))
+            if version is not None and in_any_range(version, ranges):
+                if raw_version != row["version"]:
+                    self._db.execute(
+                        "UPDATE exposures SET version=? WHERE id=?",
+                        (raw_version, row["id"]))
+                still_open.add(row["advisory_id"])
+            else:
+                self._db.execute(
+                    "UPDATE exposures SET closed_day=? WHERE id=?", (day, row["id"]))
+        for advisory_row in self._db.execute("SELECT * FROM advisories").fetchall():
+            raw_version = packages.get(advisory_row["package"])
+            if raw_version is None:
+                continue
+            version = parse_version(raw_version)
+            if version is None:
+                continue
+            _, ranges = parse_ranges(json.loads(advisory_row["ranges"]))
+            if advisory_row["advisory_id"] in still_open:
+                continue
+            if not in_any_range(version, ranges):
+                continue
+            self._db.execute(
+                "INSERT INTO exposures(deployment_id,advisory_id,package,version,"
+                "opened_day,closed_day,fix_by) VALUES(?,?,?,?,?,NULL,?)",
+                (deployment_id, advisory_row["advisory_id"],
+                 advisory_row["package"], raw_version, day,
+                 fix_by_for(advisory_row["severity"], day)))
+
+    # -- test endpoints --------------------------------------------------- #
+    def reset(self, raw_body):
+        with self._lock:
+            body = self._parse_body(raw_body)
+            values = validate_reset(body)
+            with self._db:
+                for table in ALL_TABLES:
+                    self._db.execute("DELETE FROM " + table)
+                for team in values["teams"]:
+                    self._db.execute(
+                        "INSERT INTO teams(team_id,token) VALUES(?,?)",
+                        (team["team_id"], team["token"]))
+                for deployment in values["deployments"]:
+                    self._db.execute(
+                        "INSERT INTO deployments(deployment_id,team_id,criticality,"
+                        "windows) VALUES(?,?,?,?)",
+                        (deployment["deployment_id"], deployment["team_id"],
+                         deployment["criticality"],
+                         canonical_json(deployment["windows"])))
+                self._set_meta("feed_token", values["feed_token"])
+                self._set_meta("scanner_token", values["scanner_token"])
+                self._set_meta("ops_token", values["ops_token"])
+                self._set_meta("highest_day", 0)
+                for token in [values["feed_token"], values["scanner_token"],
+                              values["ops_token"]] + [
+                                  team["token"] for team in values["teams"]]:
+                    self._db.execute(
+                        "INSERT OR IGNORE INTO tokens_ever(token) VALUES(?)", (token,))
+                self._bump_version()
+            return None
+
+    # -- feed ------------------------------------------------------------- #
+    def post_release(self, caller, raw_body, idem_key, path):
+        with self._lock:
+            body = self._parse_body(raw_body)
+            values = validate_release(body)
+
+            def apply(_body):
+                self._check_stale(values["day"])
+                exists = self._db.execute(
+                    "SELECT 1 FROM releases WHERE package=? AND version=?",
+                    (values["package"], values["version"])).fetchone()
+                if exists is not None:
+                    raise ApiError(409, "already_released",
+                                   "package and version already released")
+                self._db.execute(
+                    "INSERT INTO releases(package,version,day) VALUES(?,?,?)",
+                    (values["package"], values["version"], values["day"]))
+                self._accept_day(values["day"])
+                return 201, {"release": {
+                    "package": values["package"],
+                    "version": values["version"],
+                    "day": values["day"],
+                }}
+
+            return self._mutate(caller, idem_key, path, body, apply)
+
+    def post_advisory(self, caller, raw_body, idem_key, path):
+        with self._lock:
+            body = self._parse_body(raw_body)
+            values = validate_advisory(body)
+
+            def apply(_body):
+                self._check_stale(values["day"])
+                exists = self._db.execute(
+                    "SELECT 1 FROM advisories WHERE advisory_id=?",
+                    (values["advisory_id"],)).fetchone()
+                if exists is not None:
+                    raise ApiError(409, "already_exists", "advisory_id already exists")
+                self._db.execute(
+                    "INSERT INTO advisories(advisory_id,package,ranges,severity,"
+                    "likelihood,published_day,exploited_day) "
+                    "VALUES(?,?,?,?,?,?,NULL)",
+                    (values["advisory_id"], values["package"],
+                     canonical_json(values["ranges"]), values["severity"],
+                     values["likelihood"], values["day"]))
+                _, parsed = parse_ranges(values["ranges"])
+                self._open_exposures_for_advisory(
+                    values["advisory_id"], values["package"], parsed,
+                    values["severity"], values["day"])
+                self._accept_day(values["day"])
+                return 201, {"advisory": self._advisory_dict_from_row(
+                    self._advisory_row_or_404(values["advisory_id"]))}
+
+            return self._mutate(caller, idem_key, path, body, apply)
+
+    def post_exploited(self, caller, advisory_id, raw_body, idem_key, path):
+        with self._lock:
+            self._advisory_row_or_404(advisory_id)
+            body = self._parse_body(raw_body)
+            values = validate_exploited(body)
+
+            def apply(_body):
+                self._check_stale(values["day"])
+                row = self._advisory_row_or_404(advisory_id)
+                if row["exploited_day"] is not None:
+                    raise ApiError(409, "already_exploited",
+                                   "advisory already flagged exploited")
+                self._db.execute(
+                    "UPDATE advisories SET exploited_day=? WHERE advisory_id=?",
+                    (values["day"], advisory_id))
+                self._accept_day(values["day"])
+                return 200, {"advisory": self._advisory_dict_from_row(
+                    self._advisory_row_or_404(advisory_id))}
+
+            return self._mutate(caller, idem_key, path, body, apply)
+
+# -- tokens ----------------------------------------------------------- #
+    def post_tokens(self, caller, raw_body, idem_key, path):
+        with self._lock:
+            body = self._parse_body(raw_body)
+            values = validate_tokens(body)
+
+            def apply(_body):
+                self._check_stale(values["day"])
+                team_id = values.get("team_id")
+                if team_id is not None:
+                    row = self._db.execute(
+                        "SELECT 1 FROM teams WHERE team_id=?", (team_id,)).fetchone()
+                    if row is None:
+                        _not_found("unknown team")
+                token = values["token"]
+                taken = self._db.execute(
+                    "SELECT 1 FROM tokens_ever WHERE token=?", (token,)).fetchone()
+                if taken is None and token in (
+                        self._get_meta("feed_token"),
+                        self._get_meta("scanner_token"),
+                        self._get_meta("ops_token")):
+                    taken = True
+                if taken is not None:
+                    raise ApiError(409, "token_taken", "token is held or was held")
+                role = values.get("role")
+                if team_id is not None:
+                    self._db.execute(
+                        "UPDATE teams SET token=? WHERE team_id=?", (token, team_id))
+                    target = "team:" + team_id
+                    descriptor = {"team_id": team_id, "day": values["day"]}
+                else:
+                    self._set_meta(role + "_token", token)
+                    target = role
+                    descriptor = {"role": role, "day": values["day"]}
+                self._db.execute(
+                    "INSERT INTO tokens_ever(token) VALUES(?)", (token,))
+                self._db.execute(
+                    "INSERT INTO token_changes(day,target,token) VALUES(?,?,?)",
+                    (values["day"], target, token))
+                self._accept_day(values["day"])
+                return 200, {"token": descriptor}
+
+            return self._mutate(caller, idem_key, path, body, apply)
+
+    # -- deployments and scans ------------------------------------------- #
+    def post_scan(self, caller, deployment_id, raw_body, idem_key, path):
+        with self._lock:
+            self._deployment_row_or_404(deployment_id)
+            body = self._parse_body(raw_body)
+            values = validate_scan(body)
+
+            def apply(_body):
+                self._check_stale(values["day"])
+                for item in values["packages"]:
+                    found = self._db.execute(
+                        "SELECT 1 FROM releases WHERE package=? AND version=?",
+                        (item["package"], item["version"])).fetchone()
+                    if found is None:
+                        raise ApiError(409, "unknown_release",
+                                       "package and version are not released")
+                packages = sorted(values["packages"], key=lambda item: item["package"])
+                self._db.execute(
+                    "INSERT INTO runs(deployment_id,packages,last_scan_day) "
+                    "VALUES(?,?,?) ON CONFLICT(deployment_id) DO UPDATE SET "
+                    "packages=excluded.packages, last_scan_day=excluded.last_scan_day",
+                    (deployment_id, canonical_json(packages), values["day"]))
+                self._db.execute(
+                    "INSERT INTO scans(deployment_id,day,packages) VALUES(?,?,?)",
+                    (deployment_id, values["day"], canonical_json(packages)))
+                self._sync_exposures(deployment_id, values["day"])
+                self._accept_day(values["day"])
+                row = self._deployment_row_or_404(deployment_id)
+                return 200, {"deployment": self._deployment_dict(row)}
+
+            return self._mutate(caller, idem_key, path, body, apply)
+
+    def post_change(self, caller, deployment_id, raw_body, idem_key, path):
+        with self._lock:
+            deployment = self._deployment_row_or_404(deployment_id)
+            body = self._parse_body(raw_body)
+            values = validate_change(body)
+
+            def apply(_body):
+                self._check_stale(values["day"])
+                criticality = values.get("criticality", deployment["criticality"])
+                windows = values.get("windows", json.loads(deployment["windows"]))
+                self._db.execute(
+                    "UPDATE deployments SET criticality=?, windows=? "
+                    "WHERE deployment_id=?",
+                    (criticality, canonical_json(windows), deployment_id))
+                self._db.execute(
+                    "INSERT INTO deployment_changes(deployment_id,day,criticality,"
+                    "windows) VALUES(?,?,?,?)",
+                    (deployment_id, values["day"], criticality,
+                     canonical_json(windows)))
+                self._accept_day(values["day"])
+                row = self._deployment_row_or_404(deployment_id)
+                return 200, {"deployment": self._deployment_dict(row)}
+
+            return self._mutate(caller, idem_key, path, body, apply)
+
+    def get_deployment(self, caller, deployment_id):
+        with self._lock:
+            row = self._deployment_row_or_404(deployment_id, caller)
+            return 200, {"deployment": self._deployment_dict(row)}
+
+    # -- advisories / exposures ------------------------------------------- #
+    def get_advisory(self, advisory_id):
+        with self._lock:
+            row = self._advisory_row_or_404(advisory_id)
+            return 200, {"advisory": self._advisory_dict_from_row(row)}
+
+    def get_exposures(self, caller, query):
+        with self._lock:
+            deployment_filter = query.get("deployment_id", [None])[0]
+            if deployment_filter is not None:
+                self._deployment_row_or_404(deployment_filter, caller)
+            limit = 100
+            if "limit" in query:
+                try:
+                    limit = int(query["limit"][0])
+                except (TypeError, ValueError):
+                    _vf("limit must be an integer")
+                if not 1 <= limit <= 500:
+                    _vf("limit must be 1 to 500")
+            after = None
+            if "after" in query:
+                parts = query["after"][0].split("/")
+                if len(parts) != 2 or not valid_id(parts[0]) or not valid_id(parts[1]):
+                    _vf("after must be <deployment_id>/<advisory_id>")
+                after = (parts[0], parts[1])
+            highest = int(self._get_meta("highest_day", "0"))
+            sql = (
+                "SELECT e.deployment_id,e.advisory_id,e.package,e.version,"
+                "e.opened_day,e.fix_by,a.exploited_day "
+                "FROM exposures e "
+                "JOIN advisories a ON a.advisory_id=e.advisory_id "
+                "JOIN deployments d ON d.deployment_id=e.deployment_id "
+                "WHERE e.closed_day IS NULL")
+            params = []
+            if deployment_filter is not None:
+                sql += " AND e.deployment_id=?"
+                params.append(deployment_filter)
+            if caller.role == "team":
+                sql += " AND d.team_id=?"
+                params.append(caller.team_id)
+            if after is not None:
+                sql += (" AND (e.deployment_id > ? OR "
+                        "(e.deployment_id = ? AND e.advisory_id > ?))")
+                params.extend((after[0], after[0], after[1]))
+            sql += " ORDER BY e.deployment_id, e.advisory_id LIMIT ?"
+            params.append(limit + 1)
+            rows = self._db.execute(sql, params).fetchall()
+            has_more = len(rows) > limit
+            page = [{
+                "deployment_id": row["deployment_id"],
+                "advisory_id": row["advisory_id"],
+                "package": row["package"],
+                "version": row["version"],
+                "opened_day": row["opened_day"],
+                "fix_by": row["fix_by"],
+                "exploited": row["exploited_day"] is not None,
+                "overdue": highest > row["fix_by"],
+            } for row in rows[:limit]]
+            return 200, {"exposures": page, "has_more": has_more}
+
+    # -- plans and summary ------------------------------------------------ #
+    def post_plan(self, caller, raw_body, idem_key, path):
+        with self._lock:
+            body = self._parse_body(raw_body)
+            values = validate_plan(body)
+
+            def apply(_body):
+                day = values["day"]
+                slots = values["slots"]
+                self._check_stale(day)
+                existing = self._db.execute(
+                    "SELECT 1 FROM plans WHERE day=?", (day,)).fetchone()
+                if existing is not None:
+                    raise ApiError(409, "already_planned",
+                                   "a plan for that day already exists")
+                upgrades = self._compute_plan(day, slots)
+                self._db.execute(
+                    "INSERT INTO plans(day,slots,upgrades) VALUES(?,?,?)",
+                    (day, slots, canonical_json(upgrades)))
+                self._accept_day(day)
+                return 201, {"plan": {
+                    "day": day, "slots": slots, "upgrades": upgrades,
+                }}
+
+            return self._mutate(caller, idem_key, path, body, apply)
+
+    def _compute_plan(self, day, slots):
+        if slots <= 0:
+            return []
+        releases = {}
+        for row in self._db.execute("SELECT package,version FROM releases"):
+            version = parse_version(row["version"])
+            if version is not None:
+                releases.setdefault(row["package"], []).append(
+                    (version, row["version"]))
+        for versions in releases.values():
+            versions.sort(key=lambda pair: pair[0])
+        runs = {}
+        for row in self._db.execute("SELECT deployment_id,packages FROM runs"):
+            runs[row["deployment_id"]] = {
+                item["package"]: item["version"]
+                for item in json.loads(row["packages"])}
+        rows = self._db.execute(
+            "SELECT e.deployment_id,e.advisory_id,e.package,e.fix_by,"
+            "a.severity,a.exploited_day,a.ranges,d.criticality,d.windows "
+            "FROM exposures e "
+            "JOIN advisories a ON a.advisory_id=e.advisory_id "
+            "JOIN deployments d ON d.deployment_id=e.deployment_id "
+            "WHERE e.closed_day IS NULL").fetchall()
+        candidate_cache = {}
+        ranking = []
+        for row in rows:
+            deployment_id = row["deployment_id"]
+            advisory_id = row["advisory_id"]
+            package = row["package"]
+            raw_run_version = runs.get(deployment_id, {}).get(package)
+            if raw_run_version is None:
+                continue
+            run_version = parse_version(raw_run_version)
+            if run_version is None:
+                continue
+            if day % 7 not in json.loads(row["windows"]):
+                continue
+            cache_key = (package, advisory_id, run_version)
+            if cache_key not in candidate_cache:
+                _, ranges = parse_ranges(json.loads(row["ranges"]))
+                best = None
+                for version, version_text in releases.get(package, ()):
+                    if version <= run_version or in_any_range(version, ranges):
+                        continue
+                    if best is None or version < best[0]:
+                        best = (version, version_text)
+                candidate_cache[cache_key] = best
+            best = candidate_cache[cache_key]
+            if best is None:
+                continue
+            multiplier = 1
+            if row["exploited_day"] is not None and row["exploited_day"] <= day:
+                multiplier *= 10
+            if day > row["fix_by"]:
+                multiplier *= 5
+            weight = row["criticality"] * row["severity"] * multiplier
+            ranking.append(
+                (-weight, deployment_id, advisory_id, package, best[1]))
+        ranking.sort(key=lambda item: (item[0], item[1], item[2]))
+        upgrades = []
+        used = set()
+        for _weight, deployment_id, _advisory_id, package, version_text in ranking:
+            if len(upgrades) >= slots:
+                break
+            pair = (deployment_id, package)
+            if pair in used:
+                continue
+            used.add(pair)
+            upgrades.append({
+                "deployment_id": deployment_id,
+                "package": package,
+                "version": version_text,
+            })
+        return upgrades
+
+    def get_summary(self):
+        with self._lock:
+            day = int(self._get_meta("highest_day", "0"))
+            if (self._summary_cache is not None
+                    and self._summary_cache[0] == self._version
+                    and self._summary_cache[1] == day):
+                return 200, self._summary_cache[2]
+            row = self._db.execute(
+                "SELECT COUNT(*) AS open_count,"
+                " COALESCE(SUM(CASE WHEN ? > e.fix_by THEN 1 ELSE 0 END), 0) AS overdue,"
+                " COALESCE(SUM(CASE WHEN a.exploited_day IS NOT NULL THEN 1 ELSE 0 END), 0)"
+                "   AS exploited_open,"
+                " COALESCE(SUM(d.criticality * a.severity *"
+                "   CASE WHEN a.exploited_day IS NOT NULL AND a.exploited_day <= ?"
+                "        THEN 10 ELSE 1 END *"
+                "   CASE WHEN ? > e.fix_by THEN 5 ELSE 1 END), 0) AS risk "
+                "FROM exposures e "
+                "JOIN advisories a ON a.advisory_id=e.advisory_id "
+                "JOIN deployments d ON d.deployment_id=e.deployment_id "
+                "WHERE e.closed_day IS NULL", (day, day, day)).fetchone()
+            payload = {
+                "day": day,
+                "open_exposures": row["open_count"],
+                "overdue": row["overdue"],
+                "exploited_open": row["exploited_open"],
+                "risk": row["risk"],
+            }
+            self._summary_cache = (self._version, day, payload)
+            return 200, payload
+
+# -- state transfer --------------------------------------------------- #
+    def export_document(self):
+        with self._lock:
+            state = {
+                "highest_day": int(self._get_meta("highest_day", "0")),
+                "feed_token": self._get_meta("feed_token", ""),
+                "scanner_token": self._get_meta("scanner_token", ""),
+                "ops_token": self._get_meta("ops_token", ""),
+                "teams": [
+                    {"team_id": row["team_id"], "token": row["token"]}
+                    for row in self._db.execute(
+                        "SELECT team_id,token FROM teams ORDER BY team_id")],
+                "deployments": [
+                    {"deployment_id": row["deployment_id"],
+                     "team_id": row["team_id"],
+                     "criticality": row["criticality"],
+                     "windows": json.loads(row["windows"])}
+                    for row in self._db.execute(
+                        "SELECT * FROM deployments ORDER BY deployment_id")],
+                "deployment_changes": [
+                    {"deployment_id": row["deployment_id"], "day": row["day"],
+                     "criticality": row["criticality"],
+                     "windows": json.loads(row["windows"])}
+                    for row in self._db.execute(
+                        "SELECT * FROM deployment_changes ORDER BY id")],
+                "releases": [
+                    {"package": row["package"], "version": row["version"],
+                     "day": row["day"]}
+                    for row in self._db.execute(
+                        "SELECT * FROM releases ORDER BY package,version")],
+                "advisories": [
+                    self._advisory_dict_from_row(row)
+                    for row in self._db.execute(
+                        "SELECT * FROM advisories ORDER BY advisory_id")],
+                "scans": [
+                    {"deployment_id": row["deployment_id"], "day": row["day"],
+                     "packages": json.loads(row["packages"])}
+                    for row in self._db.execute("SELECT * FROM scans ORDER BY id")],
+                "runs": [
+                    {"deployment_id": row["deployment_id"],
+                     "packages": json.loads(row["packages"]),
+                     "last_scan_day": row["last_scan_day"]}
+                    for row in self._db.execute(
+                        "SELECT * FROM runs ORDER BY deployment_id")],
+                "exposures": [
+                    {"deployment_id": row["deployment_id"],
+                     "advisory_id": row["advisory_id"],
+                     "package": row["package"], "version": row["version"],
+                     "opened_day": row["opened_day"],
+                     "closed_day": row["closed_day"],
+                     "fix_by": row["fix_by"]}
+                    for row in self._db.execute(
+                        "SELECT * FROM exposures ORDER BY id")],
+                "plans": [
+                    {"day": row["day"], "slots": row["slots"],
+                     "upgrades": json.loads(row["upgrades"])}
+                    for row in self._db.execute("SELECT * FROM plans ORDER BY day")],
+                "tokens_ever": [
+                    row["token"]
+                    for row in self._db.execute(
+                        "SELECT token FROM tokens_ever ORDER BY token")],
+                "token_changes": [
+                    {"day": row["day"], "target": row["target"],
+                     "token": row["token"]}
+                    for row in self._db.execute(
+                        "SELECT * FROM token_changes ORDER BY id")],
+                "idempotency": [
+                    {"caller": row["caller"], "key": row["key"],
+                     "path": row["path"], "body": json.loads(row["body"]),
+                     "status": row["status"],
+                     "response": json.loads(row["response"])}
+                    for row in self._db.execute(
+                        "SELECT * FROM idempotency ORDER BY caller,key")],
+            }
+            return {
+                "format": EXPORT_FORMAT,
+                "version": EXPORT_VERSION,
+                "checksum": _state_checksum(state),
+                "state": state,
+            }
+
+    def import_document(self, raw_body):
+        with self._lock:
+            document = self._parse_body(raw_body)
+            _only_keys(document, ("format", "version", "checksum", "state"))
+            if (document.get("format") != EXPORT_FORMAT
+                    or document.get("version") != EXPORT_VERSION):
+                _vf("document was not produced by this service")
+            state = document.get("state")
+            if not isinstance(state, dict):
+                _vf("document state is missing")
+            if document.get("checksum") != _state_checksum(state):
+                _vf("document checksum does not match")
+            values = validate_export_state(state)
+            with self._db:
+                for table in ALL_TABLES:
+                    self._db.execute("DELETE FROM " + table)
+                for team in values["teams"]:
+                    self._db.execute(
+                        "INSERT INTO teams(team_id,token) VALUES(?,?)",
+                        (team["team_id"], team["token"]))
+                for deployment in values["deployments"]:
+                    self._db.execute(
+                        "INSERT INTO deployments(deployment_id,team_id,criticality,"
+                        "windows) VALUES(?,?,?,?)",
+                        (deployment["deployment_id"], deployment["team_id"],
+                         deployment["criticality"],
+                         canonical_json(deployment["windows"])))
+                for change in values["deployment_changes"]:
+                    self._db.execute(
+                        "INSERT INTO deployment_changes(deployment_id,day,criticality,"
+                        "windows) VALUES(?,?,?,?)",
+                        (change["deployment_id"], change["day"],
+                         change["criticality"], canonical_json(change["windows"])))
+                for release in values["releases"]:
+                    self._db.execute(
+                        "INSERT INTO releases(package,version,day) VALUES(?,?,?)",
+                        (release["package"], release["version"], release["day"]))
+                for advisory in values["advisories"]:
+                    self._db.execute(
+                        "INSERT INTO advisories(advisory_id,package,ranges,severity,"
+                        "likelihood,published_day,exploited_day) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (advisory["advisory_id"], advisory["package"],
+                         canonical_json(advisory["ranges"]), advisory["severity"],
+                         advisory["likelihood"], advisory["published_day"],
+                         advisory["exploited_day"]))
+                for scan in values["scans"]:
+                    self._db.execute(
+                        "INSERT INTO scans(deployment_id,day,packages) "
+                        "VALUES(?,?,?)",
+                        (scan["deployment_id"], scan["day"],
+                         canonical_json(scan["packages"])))
+                for run in values["runs"]:
+                    self._db.execute(
+                        "INSERT INTO runs(deployment_id,packages,last_scan_day) "
+                        "VALUES(?,?,?)",
+                        (run["deployment_id"], canonical_json(run["packages"]),
+                         run["last_scan_day"]))
+                for exposure in values["exposures"]:
+                    self._db.execute(
+                        "INSERT INTO exposures(deployment_id,advisory_id,package,"
+                        "version,opened_day,closed_day,fix_by) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (exposure["deployment_id"], exposure["advisory_id"],
+                         exposure["package"], exposure["version"],
+                         exposure["opened_day"], exposure["closed_day"],
+                         exposure["fix_by"]))
+                for plan in values["plans"]:
+                    self._db.execute(
+                        "INSERT INTO plans(day,slots,upgrades) VALUES(?,?,?)",
+                        (plan["day"], plan["slots"],
+                         canonical_json(plan["upgrades"])))
+                for token in values["tokens_ever"]:
+                    self._db.execute(
+                        "INSERT INTO tokens_ever(token) VALUES(?)", (token,))
+                for change in values["token_changes"]:
+                    self._db.execute(
+                        "INSERT INTO token_changes(day,target,token) VALUES(?,?,?)",
+                        (change["day"], change["target"], change["token"]))
+                for entry in values["idempotency"]:
+                    self._db.execute(
+                        "INSERT INTO idempotency(caller,key,path,body,status,response) "
+                        "VALUES(?,?,?,?,?,?)",
+                        (entry["caller"], entry["key"], entry["path"],
+                         canonical_json(entry["body"]), entry["status"],
+                         canonical_json(entry["response"])))
+                self._set_meta("highest_day", values["highest_day"])
+                self._set_meta("feed_token", values["feed_token"])
+                self._set_meta("scanner_token", values["scanner_token"])
+                self._set_meta("ops_token", values["ops_token"])
+                self._bump_version()
+            return None
+
+
+BIG_DAY = 10 ** 15
+
+STATE_KEYS = (
+    "highest_day", "feed_token", "scanner_token", "ops_token", "teams",
+    "deployments", "deployment_changes", "releases", "advisories", "scans",
+    "runs", "exposures", "plans", "tokens_ever", "token_changes", "idempotency",
+)
+
+
+def _state_checksum(state):
+    return hashlib.sha256(canonical_json(state).encode("utf-8")).hexdigest()
+
+
+def _list_field(obj, key, what):
+    value = obj[key]
+    if not isinstance(value, list):
+        _vf("%s.%s must be a list" % (what, key))
+    return value
+
+
+def validate_export_state(state):
+    """Validate a state document completely; return normalized values."""
+    _require(state, STATE_KEYS, "state")
+    highest_day = state["highest_day"]
+    if type(highest_day) is not int or highest_day < 0:
+        _vf("state.highest_day must be a non-negative integer")
+    meta_tokens = {}
+    for key in ("feed_token", "scanner_token", "ops_token"):
+        if not isinstance(state[key], str):
+            _vf("state.%s must be a string" % key)
+        meta_tokens[key] = state[key]
+
+    tokens = set()
+    teams = []
+    team_ids = set()
+    for item in _list_field(state, "teams", "state"):
+        _require(item, ("team_id", "token"), "team")
+        team_id = _id_field(item, "team_id", "team")
+        if team_id in team_ids:
+            _vf("team ids must be unique")
+        team_ids.add(team_id)
+        token = _token_value(item["token"])
+        if token in tokens:
+            _vf("tokens must be unique")
+        tokens.add(token)
+        teams.append({"team_id": team_id, "token": token})
+    for key in ("feed_token", "scanner_token", "ops_token"):
+        token = meta_tokens[key]
+        if token != "":
+            if token in tokens:
+                _vf("tokens must be unique")
+            tokens.add(token)
+
+    deployments = []
+    deployment_ids = set()
+    for item in _list_field(state, "deployments", "state"):
+        _require(item, ("deployment_id", "team_id", "criticality", "windows"),
+                 "deployment")
+        deployment_id = _id_field(item, "deployment_id", "deployment")
+        if deployment_id in deployment_ids:
+            _vf("deployment ids must be unique")
+        deployment_ids.add(deployment_id)
+        team_id = _id_field(item, "team_id", "deployment")
+        if team_id not in team_ids:
+            _vf("deployment names an unknown team")
+        deployments.append({
+            "deployment_id": deployment_id,
+            "team_id": team_id,
+            "criticality": _int_field(item, "criticality", 1, 5, "deployment"),
+            "windows": _windows(item["windows"]),
+        })
+
+    changes = []
+    for item in _list_field(state, "deployment_changes", "state"):
+        _require(item, ("deployment_id", "day", "criticality", "windows"),
+                 "deployment_change")
+        deployment_id = _id_field(item, "deployment_id", "deployment_change")
+        if deployment_id not in deployment_ids:
+            _vf("change names an unknown deployment")
+        changes.append({
+            "deployment_id": deployment_id,
+            "day": _int_field(item, "day", 0, BIG_DAY, "deployment_change"),
+            "criticality": _int_field(item, "criticality", 1, 5,
+                                      "deployment_change"),
+            "windows": _windows(item["windows"]),
+        })
+
+    releases = []
+    release_set = set()
+    for item in _list_field(state, "releases", "state"):
+        _require(item, ("package", "version", "day"), "release")
+        package = _package_field(item, "package", "release")
+        version = version_str(_version_field(item, "version", "release"))
+        if (package, version) in release_set:
+            _vf("releases must be unique")
+        release_set.add((package, version))
+        releases.append({
+            "package": package, "version": version,
+            "day": _int_field(item, "day", 0, BIG_DAY, "release"),
+        })
+
+    advisories = []
+    advisory_ids = set()
+    for item in _list_field(state, "advisories", "state"):
+        _require(item, ("advisory_id", "package", "ranges", "severity",
+                        "likelihood", "published_day", "exploited_day"),
+                 "advisory")
+        advisory_id = _id_field(item, "advisory_id", "advisory")
+        if advisory_id in advisory_ids:
+            _vf("advisory ids must be unique")
+        advisory_ids.add(advisory_id)
+        ranges, _ = parse_ranges(item["ranges"])
+        exploited_day = item["exploited_day"]
+        if exploited_day is not None:
+            if type(exploited_day) is not int or exploited_day < 0:
+                _vf("advisory.exploited_day must be null or a non-negative integer")
+        advisories.append({
+            "advisory_id": advisory_id,
+            "package": _package_field(item, "package", "advisory"),
+            "ranges": ranges,
+            "severity": _int_field(item, "severity", 0, 100, "advisory"),
+            "likelihood": _int_field(item, "likelihood", 0, 1000, "advisory"),
+            "published_day": _int_field(item, "published_day", 0, BIG_DAY,
+                                        "advisory"),
+            "exploited_day": exploited_day,
+        })
+
+    scans = []
+    for item in _list_field(state, "scans", "state"):
+        _require(item, ("deployment_id", "day", "packages"), "scan")
+        deployment_id = _id_field(item, "deployment_id", "scan")
+        if deployment_id not in deployment_ids:
+            _vf("scan names an unknown deployment")
+        packages = _scan_packages(item["packages"])
+        for package in packages:
+            if (package["package"], package["version"]) not in release_set:
+                _vf("scan names a package and version that are not released")
+        scans.append({
+            "deployment_id": deployment_id,
+            "day": _int_field(item, "day", 0, BIG_DAY, "scan"),
+            "packages": packages,
+        })
+
+    runs = []
+    run_deployments = set()
+    for item in _list_field(state, "runs", "state"):
+        _require(item, ("deployment_id", "packages", "last_scan_day"), "run")
+        deployment_id = _id_field(item, "deployment_id", "run")
+        if deployment_id not in deployment_ids:
+            _vf("run names an unknown deployment")
+        if deployment_id in run_deployments:
+            _vf("runs must be unique per deployment")
+        run_deployments.add(deployment_id)
+        packages = _scan_packages(item["packages"])
+        for package in packages:
+            if (package["package"], package["version"]) not in release_set:
+                _vf("run names a package and version that are not released")
+        runs.append({
+            "deployment_id": deployment_id,
+            "packages": packages,
+            "last_scan_day": _int_field(item, "last_scan_day", 0, BIG_DAY, "run"),
+        })
+
+    exposures = []
+    for item in _list_field(state, "exposures", "state"):
+        _require(item, ("deployment_id", "advisory_id", "package", "version",
+                        "opened_day", "closed_day", "fix_by"), "exposure")
+        deployment_id = _id_field(item, "deployment_id", "exposure")
+        advisory_id = _id_field(item, "advisory_id", "exposure")
+        if deployment_id not in deployment_ids:
+            _vf("exposure names an unknown deployment")
+        if advisory_id not in advisory_ids:
+            _vf("exposure names an unknown advisory")
+        closed_day = item["closed_day"]
+        if closed_day is not None:
+            if type(closed_day) is not int or closed_day < 0:
+                _vf("exposure.closed_day must be null or a non-negative integer")
+        exposures.append({
+            "deployment_id": deployment_id,
+            "advisory_id": advisory_id,
+            "package": _package_field(item, "package", "exposure"),
+            "version": version_str(_version_field(item, "version", "exposure")),
+            "opened_day": _int_field(item, "opened_day", 0, BIG_DAY, "exposure"),
+            "closed_day": closed_day,
+            "fix_by": _int_field(item, "fix_by", 0, BIG_DAY, "exposure"),
+        })
+
+    plans = []
+    plan_days = set()
+    for item in _list_field(state, "plans", "state"):
+        _require(item, ("day", "slots", "upgrades"), "plan")
+        day = _int_field(item, "day", 0, BIG_DAY, "plan")
+        if day in plan_days:
+            _vf("plan days must be unique")
+        plan_days.add(day)
+        if not isinstance(item["upgrades"], list):
+            _vf("plan.upgrades must be a list")
+        upgrades = []
+        for upgrade in item["upgrades"]:
+            _require(upgrade, ("deployment_id", "package", "version"), "upgrade")
+            deployment_id = _id_field(upgrade, "deployment_id", "upgrade")
+            if deployment_id not in deployment_ids:
+                _vf("upgrade names an unknown deployment")
+            upgrades.append({
+                "deployment_id": deployment_id,
+                "package": _package_field(upgrade, "package", "upgrade"),
+                "version": version_str(_version_field(upgrade, "version", "upgrade")),
+            })
+        plans.append({
+            "day": day,
+            "slots": _int_field(item, "slots", 0, 1000, "plan"),
+            "upgrades": upgrades,
+        })
+
+    tokens_ever = []
+    tokens_ever_set = set()
+    for token in _list_field(state, "tokens_ever", "state"):
+        if not isinstance(token, str) or token == "":
+            _vf("state.tokens_ever must hold non-empty strings")
+        if token in tokens_ever_set:
+            _vf("state.tokens_ever must be unique")
+        tokens_ever_set.add(token)
+        tokens_ever.append(token)
+    for token in tokens:
+        if token not in tokens_ever_set:
+            _vf("tokens_ever must hold every current token")
+
+    token_changes = []
+    for item in _list_field(state, "token_changes", "state"):
+        _require(item, ("day", "target", "token"), "token_change")
+        target = item["target"]
+        if not isinstance(target, str) or target == "":
+            _vf("token_change.target must be a non-empty string")
+        token_changes.append({
+            "day": _int_field(item, "day", 0, BIG_DAY, "token_change"),
+            "target": target,
+            "token": _token_value(item["token"], "token_change.token"),
+        })
+
+    idempotency = []
+    idempotency_keys = set()
+    for item in _list_field(state, "idempotency", "state"):
+        _require(item, ("caller", "key", "path", "body", "status", "response"),
+                 "idempotency")
+        caller = item["caller"]
+        key = item["key"]
+        path = item["path"]
+        if not isinstance(caller, str) or caller == "":
+            _vf("idempotency.caller must be a non-empty string")
+        if not isinstance(key, str) or not 1 <= len(key) <= 200:
+            _vf("idempotency.key must be 1 to 200 characters")
+        if not isinstance(path, str) or path == "":
+            _vf("idempotency.path must be a non-empty string")
+        if (caller, key) in idempotency_keys:
+            _vf("idempotency entries must be unique per caller and key")
+        idempotency_keys.add((caller, key))
+        if not isinstance(item["body"], dict):
+            _vf("idempotency.body must be a JSON object")
+        if type(item["status"]) is not int or not 200 <= item["status"] <= 599:
+            _vf("idempotency.status must be an HTTP status")
+        if not isinstance(item["response"], dict):
+            _vf("idempotency.response must be a JSON object")
+        idempotency.append({
+            "caller": caller, "key": key, "path": path,
+            "body": item["body"], "status": item["status"],
+            "response": item["response"],
+        })
+
+    return {
+        "highest_day": highest_day,
+        "feed_token": meta_tokens["feed_token"],
+        "scanner_token": meta_tokens["scanner_token"],
+        "ops_token": meta_tokens["ops_token"],
+        "teams": teams,
+        "deployments": deployments,
+        "deployment_changes": changes,
+        "releases": releases,
+        "advisories": advisories,
+        "scans": scans,
+        "runs": runs,
+        "exposures": exposures,
+        "plans": plans,
+        "tokens_ever": tokens_ever,
+        "token_changes": token_changes,
+        "idempotency": idempotency,
+    }
